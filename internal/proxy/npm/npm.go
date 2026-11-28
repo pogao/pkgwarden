@@ -153,7 +153,7 @@ func (r *Registry) load(ctx context.Context, name string) (*snapshot, *policy.Pa
 	go func() { downloads <- r.weeklyDownloads(ctx, name) }()
 	// The abbreviated install-v1 document lacks time and _npmUser.
 	snap, err := proxy.FetchParsed(ctx, r.o.HTTP, r.o.Registry+"/"+url.PathEscape(name), http.Header{"Accept": {"application/json"}},
-		func(b []byte) (*snapshot, int64, error) { return parseSnapshot(name, b) })
+		func(d *proxy.Doc, b []byte) (*snapshot, int64, error) { return parseSnapshot(name, d, b) })
 	if err != nil {
 		return nil, nil, err
 	}

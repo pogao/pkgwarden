@@ -30,8 +30,8 @@ func New[K comparable, V any](ttl time.Duration, max int) *TTL[K, V] {
 }
 
 // NewWeighted returns a cache holding entries for ttl each, whose weights
-// sum to at most budget. It never stores an entry that weighs more than
-// half the budget, so one entry cannot empty the cache.
+// sum to at most budget. Set never stores an entry that weighs more than
+// half the budget, so one new entry cannot empty the cache.
 func NewWeighted[K comparable, V any](ttl time.Duration, budget int64, weight func(K, V) int64) *TTL[K, V] {
 	return &TTL[K, V]{ttl: ttl, budget: budget, weight: weight, items: make(map[K]*entry[V])}
 }
@@ -70,6 +70,41 @@ func (c *TTL[K, V]) Set(key K, value V) {
 	e.timer = time.AfterFunc(c.ttl, func() { c.expire(key) })
 	c.items[key] = e
 	c.used += w
+}
+
+// Update replaces the live value under key with the one f returns for it,
+// keeping the entry's expiry, and reports whether it did. f runs with the
+// cache locked and returns false to leave the entry as it is. Update evicts
+// arbitrary other entries to make room, never the entry itself. Unlike Set,
+// it stores a value heavier than half the budget, up to the whole budget,
+// so a caller that grows an entry bounds the growth itself.
+func (c *TTL[K, V]) Update(key K, f func(V) (V, bool)) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.items[key]
+	if !ok || time.Now().After(e.expires) {
+		return false
+	}
+	v, ok := f(e.value)
+	if !ok {
+		return false
+	}
+	w := c.weight(key, v)
+	if w > c.budget {
+		return false
+	}
+	c.used -= e.weight
+	for k := range c.items {
+		if c.used+w <= c.budget {
+			break
+		}
+		if k != key {
+			c.delete(k)
+		}
+	}
+	e.value, e.weight = v, w
+	c.used += w
+	return true
 }
 
 // expire deletes the entry under key if it has expired. A timer that fired

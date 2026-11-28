@@ -122,3 +122,31 @@ func TestEntryHeavierThanHalfTheBudgetIsNotStored(t *testing.T) {
 		t.Error("refusing a heavy entry evicted another one")
 	}
 }
+
+func TestUpdateKeepsExpiryAndNeverEvictsItsEntry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := cache.NewWeighted(time.Minute, 100, byValue)
+		c.Set(1, 40)
+		c.Set(2, 40)
+		time.Sleep(30 * time.Second)
+		if !c.Update(1, func(w int64) (int64, bool) { return 90, true }) {
+			t.Fatal("Update refused a value that fits the budget")
+		}
+		if w, ok := c.Get(1); !ok || w != 90 {
+			t.Errorf("Get = %d, %v; want the updated value", w, ok)
+		}
+		if _, ok := c.Get(2); ok {
+			t.Error("Update left more than the budget in the cache")
+		}
+		if c.Update(1, func(int64) (int64, bool) { return 101, true }) {
+			t.Error("Update stored a value heavier than the budget")
+		}
+		if c.Update(3, func(int64) (int64, bool) { return 1, true }) {
+			t.Error("Update stored a value under a missing key")
+		}
+		time.Sleep(31 * time.Second)
+		if _, ok := c.Get(1); ok {
+			t.Error("Update renewed the entry's expiry")
+		}
+	})
+}
