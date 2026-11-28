@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -675,5 +676,135 @@ func TestPackumentFollowsPolicyAndUpstreamChangesAtOnce(t *testing.T) {
 	check("after the metadata TTL", "1.0.0", "1.1.0", "1.2.0")
 	if n := fetches.Load(); n != 2 {
 		t.Errorf("upstream served the packument %d times, want 2", n)
+	}
+}
+
+func paddedRegistry(t *testing.T, sizes map[string]struct{ old, young, pad int }) (*httptest.Server, func(name string) int) {
+	t.Helper()
+	var mu sync.Mutex
+	fetches := map[string]int{}
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		size, ok := sizes[name]
+		switch {
+		case strings.HasSuffix(r.URL.Path, ".tgz"):
+			w.Write(tarballBytes(r.URL.Path))
+		case ok:
+			mu.Lock()
+			fetches[name]++
+			mu.Unlock()
+			versions, times := map[string]any{}, map[string]string{"created": old.Format(npmTime)}
+			add := func(v string, at time.Time) {
+				versions[v] = map[string]any{"name": name, "version": v, "readme": strings.Repeat("x", size.pad),
+					"dist": map[string]string{"tarball": srv.URL + "/" + name + "/-/" + name + "-" + v + ".tgz"}}
+				times[v] = at.Format(npmTime)
+			}
+			for i := range size.old {
+				add(fmt.Sprintf("1.0.%d", i), old)
+			}
+			for i := range size.young {
+				add(fmt.Sprintf("2.0.%d", i), young)
+			}
+			json.NewEncoder(w).Encode(map[string]any{"name": name, "dist-tags": map[string]string{"latest": "1.0.0"}, "versions": versions, "time": times})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func(name string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return fetches[name]
+	}
+}
+
+func newPaddedEnv(t *testing.T, cacheBytes int64, sizes map[string]struct{ old, young, pad int }) (*httptest.Server, func(string) int) {
+	t.Helper()
+	upstream, fetches := paddedRegistry(t, sizes)
+	engine := policy.New(policy.Config{Cooldown: week}, fakeSource(nil))
+	reg := npm.New(npm.Options{
+		Registry:  upstream.URL,
+		Downloads: upstream.URL,
+		Engine:    engine,
+		HTTP:      proxy.NewUpstream(http.DefaultClient, "pkgwarden-test", time.Minute, cacheBytes),
+	})
+	srv := httptest.NewServer(proxy.NewServer(engine, reg))
+	t.Cleanup(srv.Close)
+	return srv, fetches
+}
+
+func getFrom(t *testing.T, host, url string) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = host
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, b
+}
+
+func TestPackumentTooBigToCacheTakesNoCacheBudget(t *testing.T) {
+	srv, fetches := newPaddedEnv(t, 30000, map[string]struct{ old, young, pad int }{
+		"a":   {old: 1, pad: 13500},
+		"b":   {old: 1, pad: 13500},
+		"big": {old: 1, young: 6, pad: 3000},
+	})
+	tarball := func(name string) {
+		t.Helper()
+		if resp, body := get(t, srv.URL+"/npm/"+name+"/-/"+name+"-1.0.0.tgz"); resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s tarball: status %d: %s", name, resp.StatusCode, body)
+		}
+	}
+
+	tarball("a")
+	tarball("b")
+	for range 3 {
+		if resp, body := get(t, srv.URL+"/npm/big"); resp.StatusCode != http.StatusOK {
+			t.Fatalf("big packument: status %d: %s", resp.StatusCode, body)
+		}
+	}
+	tarball("a")
+	tarball("b")
+
+	if n := fetches("big"); n != 3 {
+		t.Fatalf("big fetched %d times, want 3: its packument must be too big to cache", n)
+	}
+	if n := fetches("a") + fetches("b"); n != 2 {
+		t.Errorf("a and b fetched %d times, want 2: a packument the cache refused pushed cached ones out", n)
+	}
+}
+
+func TestClientAddressesDoNotEvictTheirSharedPackument(t *testing.T) {
+	srv, fetches := newPaddedEnv(t, 10000, map[string]struct{ old, young, pad int }{
+		"p": {old: 1, pad: 3700},
+	})
+
+	for i := range 10 {
+		host := []string{"a.example", "b.example"}[i%2]
+		resp, body := getFrom(t, host, srv.URL+"/npm/p")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("request %d: status %d: %s", i, resp.StatusCode, body)
+		}
+		var doc packumentView
+		if err := json.Unmarshal(body, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := doc.Versions["1.0.0"].Dist.Tarball, "http://"+host+"/npm/p/-/p-1.0.0.tgz"; got != want {
+			t.Errorf("request %d: tarball = %q, want %q", i, got, want)
+		}
+	}
+
+	if n := fetches("p"); n != 1 {
+		t.Errorf("upstream served the packument %d times, want 1", n)
 	}
 }
