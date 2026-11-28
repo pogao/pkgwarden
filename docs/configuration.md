@@ -150,7 +150,7 @@ The most memory, in bytes, that the metadata cache holds. Each document counts a
 
 The budget also counts each npm packument as pkgwarden last rewrote it, one copy for each address that clients use to reach pkgwarden. With [`-public-url`](#-public-url) set, a packument has one copy. The copies of one packument count at most half the budget together, on top of the packument itself. pkgwarden never drops a packument to make room for its copies, and the copies leave the cache with their packument. pkgwarden keeps no copy of a packument that the cache does not hold.
 
-The default of 256 MiB holds the largest packument in common use, renovate at about 75 MB, along with many smaller documents. A budget below about 150 MiB leaves renovate out, and then every download of such a package fetches and parses its packument again. To size the container around the budget, see [Give it enough memory](deployment.md#give-it-enough-memory).
+The default of 256 MiB holds the largest packument in common use, renovate at about 75 MB, along with many smaller documents. Two rewritten copies of renovate do not fit in half the default budget. If clients reach pkgwarden at more than one address, set [`-public-url`](#-public-url) so that every address shares one copy. Otherwise requests from all but one address rewrite renovate each time. A budget below about 150 MiB leaves renovate out, and then every download of such a package fetches and parses its packument again. To size the container around the budget, see [Give it enough memory](deployment.md#give-it-enough-memory).
 
 ## Policy flags
 
