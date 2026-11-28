@@ -43,21 +43,34 @@ const DownloadsTimeout = 5 * time.Second
 
 // Upstream fetches from upstream registries. Metadata fetched through Fetch
 // or FetchParsed is cached briefly and concurrent identical requests share
-// one round trip. Keep adds what an adapter derived from metadata to the same
-// cache. Artifacts go through Open and are never cached, and neither are
-// POSTs.
+// one round trip. An adapter keeps what it derives from a parsed document
+// with that document, through its Doc. Artifacts go through Open and are
+// never cached, and neither are POSTs.
 type Upstream struct {
 	client    *http.Client
 	userAgent string
+	budget    int64
 	meta      *cache.TTL[string, document]
 	group     singleflight.Group
 }
 
-// document is a cached metadata body, or what a FetchParsed caller made of
-// it, with its size in bytes.
 type document struct {
 	v    any
 	size int64
+	doc  *Doc
+	kept map[string]document
+}
+
+func (d document) weight() int64 {
+	return d.size + entryOverhead + keptWeight(d.kept)
+}
+
+func keptWeight(kept map[string]document) int64 {
+	var w int64
+	for k, d := range kept {
+		w += int64(len(k)) + d.weight()
+	}
+	return w
 }
 
 // entryOverhead approximates what the cache spends on an entry besides its
@@ -68,15 +81,15 @@ const entryOverhead = 256
 // at most cacheBytes of it.
 func NewUpstream(client *http.Client, userAgent string, metaTTL time.Duration, cacheBytes int64) *Upstream {
 	meta := cache.NewWeighted(metaTTL, cacheBytes, func(key string, d document) int64 {
-		return int64(len(key)) + d.size + entryOverhead
+		return int64(len(key)) + d.weight()
 	})
-	return &Upstream{client: client, userAgent: userAgent, meta: meta}
+	return &Upstream{client: client, userAgent: userAgent, budget: cacheBytes, meta: meta}
 }
 
 // Fetch returns the body of a metadata document. A 404 or 410 yields ErrNotFound.
 func (u *Upstream) Fetch(ctx context.Context, url string, header http.Header) ([]byte, error) {
-	v, err := u.fetch(ctx, header.Get("Accept")+" "+url, url, header, func(b []byte) (any, int64, error) {
-		return b, int64(len(b)), nil
+	v, err := u.fetch(ctx, header.Get("Accept")+" "+url, url, header, func(b []byte) (document, error) {
+		return document{v: b, size: int64(len(b))}, nil
 	})
 	b, _ := v.([]byte)
 	return b, err
@@ -85,11 +98,15 @@ func (u *Upstream) Fetch(ctx context.Context, url string, header http.Header) ([
 // FetchParsed is Fetch for a document that callers use only in parsed
 // form. It caches parse's result in place of the body. parse runs once for
 // each download, shared by concurrent callers, and returns the size in bytes
-// of what it made. Every caller must parse a URL and Accept header the same
-// way.
-func FetchParsed[T any](ctx context.Context, u *Upstream, url string, header http.Header, parse func([]byte) (T, int64, error)) (T, error) {
-	v, err := u.fetch(ctx, "parsed "+header.Get("Accept")+" "+url, url, header, func(b []byte) (any, int64, error) {
-		return parse(b)
+// of what it made. parse also gets the download's Doc, through which callers
+// keep what they derive from the result. Every caller must parse a URL and
+// Accept header the same way.
+func FetchParsed[T any](ctx context.Context, u *Upstream, url string, header http.Header, parse func(*Doc, []byte) (T, int64, error)) (T, error) {
+	key := "parsed " + header.Get("Accept") + " " + url
+	v, err := u.fetch(ctx, key, url, header, func(b []byte) (document, error) {
+		d := &Doc{u: u, key: key}
+		v, size, err := parse(d, b)
+		return document{v: v, size: size, doc: d}, err
 	})
 	if err != nil {
 		var zero T
@@ -98,20 +115,52 @@ func FetchParsed[T any](ctx context.Context, u *Upstream, url string, header htt
 	return v.(T), nil
 }
 
-// Keep stores v in the metadata cache under key for the metadata TTL,
-// counting size bytes against the cache's budget. Only Kept returns it.
-func (u *Upstream) Keep(key string, v any, size int64) {
-	u.meta.Set("kept "+key, document{v: v, size: size})
+// Doc is one download of a document that FetchParsed parsed. Values kept
+// with a Doc live in that download's cache entry. They count against the
+// metadata budget with it, never evict it, and leave the cache with it.
+// While the cache does not hold this download, because it refused it,
+// dropped it, or replaced it with a newer one, Keep keeps nothing and Kept
+// finds nothing.
+type Doc struct {
+	u   *Upstream
+	key string
 }
 
-// Kept returns the value that Keep last stored under key, if the cache
-// still holds it.
-func (u *Upstream) Kept(key string) (any, bool) {
-	d, ok := u.meta.Get("kept " + key)
-	return d.v, ok
+// Kept returns the value that Keep last stored under key with d.
+func (d *Doc) Kept(key string) (any, bool) {
+	e, ok := d.u.meta.Get(d.key)
+	if !ok || e.doc != d {
+		return nil, false
+	}
+	k, ok := e.kept[key]
+	return k.v, ok
 }
 
-func (u *Upstream) fetch(ctx context.Context, key, url string, header http.Header, parse func([]byte) (any, int64, error)) (any, error) {
+// Keep stores v, which weighs size bytes, under key with d, in place of what
+// was kept there before. The values kept with one Doc weigh at most half
+// the budget together, so with their document, which Set holds to half,
+// they never take more than the whole cache. A caller replaces a value it
+// can no longer use, so when v does not fit, Keep drops the old one too.
+func (d *Doc) Keep(key string, v any, size int64) {
+	d.u.meta.Update(d.key, func(e document) (document, bool) {
+		if e.doc != d {
+			return e, false
+		}
+		kept := map[string]document{key: {v: v, size: size}}
+		for k, kd := range e.kept {
+			if k != key {
+				kept[k] = kd
+			}
+		}
+		if 2*keptWeight(kept) > d.u.budget {
+			delete(kept, key)
+		}
+		e.kept = kept
+		return e, true
+	})
+}
+
+func (u *Upstream) fetch(ctx context.Context, key, url string, header http.Header, parse func([]byte) (document, error)) (any, error) {
 	if d, ok := u.meta.Get(key); ok {
 		telemetry.RecordCache("metadata", true)
 		slog.DebugContext(ctx, "metadata cache hit", "url", url)
@@ -140,12 +189,12 @@ func (u *Upstream) fetch(ctx context.Context, key, url string, header http.Heade
 		if err != nil {
 			return nil, fmt.Errorf("GET %s: %w", url, err)
 		}
-		v, size, err := parse(b)
+		d, err := parse(b)
 		if err != nil {
 			return nil, err
 		}
-		u.meta.Set(key, document{v: v, size: size})
-		return v, nil
+		u.meta.Set(key, d)
+		return d.v, nil
 	})
 	var res singleflight.Result
 	select {

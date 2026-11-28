@@ -8,20 +8,20 @@ import (
 	"path"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"golang.org/x/mod/semver"
 
 	"github.com/pogao/pkgwarden/internal/ecosystem"
 	"github.com/pogao/pkgwarden/internal/policy"
+	"github.com/pogao/pkgwarden/internal/proxy"
 )
 
 // snapshot is a packument as the metadata cache keeps it: the upstream
 // document, which filtering parses and rewrites, and the facts a policy
 // check needs, parsed once.
 type snapshot struct {
-	id  snapshotID
+	doc *proxy.Doc
 	raw []byte
 	// pkg has no WeeklyDownloads, which come from another document.
 	pkg policy.Package
@@ -29,17 +29,11 @@ type snapshot struct {
 	files map[string]string
 }
 
-// snapshotID names one snapshot without keeping it reachable, so a kept
-// rewrite does not hold its upstream document after the cache drops it.
-type snapshotID uint64
-
-var lastSnapshotID atomic.Uint64
-
 // releaseOverhead approximates the memory a release takes in a snapshot
 // besides its version string.
 const releaseOverhead = 256
 
-func parseSnapshot(name string, raw []byte) (*snapshot, int64, error) {
+func parseSnapshot(name string, d *proxy.Doc, raw []byte) (*snapshot, int64, error) {
 	var doc struct {
 		Versions map[string]struct {
 			NpmUser struct {
@@ -71,7 +65,7 @@ func parseSnapshot(name string, raw []byte) (*snapshot, int64, error) {
 		maintainers = append(maintainers, m.Name)
 	}
 	s := &snapshot{
-		id:    snapshotID(lastSnapshotID.Add(1)),
+		doc:   d,
 		raw:   raw,
 		pkg:   policy.Package{Ecosystem: ecosystem.Npm, Name: name, Created: published("created")},
 		files: make(map[string]string, len(doc.Versions)),
