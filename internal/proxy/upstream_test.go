@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -266,4 +267,38 @@ func TestKeptValuesLeaveWithTheirDocument(t *testing.T) {
 			t.Errorf("Kept = %v; an old download found the value kept with the one that replaced it", v)
 		}
 	})
+}
+
+// pauseThenEnd is the end of an upstream body that arrives a while after its
+// last byte.
+type pauseThenEnd time.Duration
+
+func (p pauseThenEnd) Read([]byte) (int, error) {
+	time.Sleep(time.Duration(p))
+	return 0, io.EOF
+}
+
+func TestRelayDeliversAResponseWhoseEndArrivesLate(t *testing.T) {
+	old := RelayStallTimeout
+	RelayStallTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { RelayStallTimeout = old })
+	for _, size := range []int{1000, 100 << 10} {
+		body := strings.Repeat("x", size)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			Relay(w, r, &http.Response{StatusCode: http.StatusOK, Header: http.Header{},
+				Body: io.NopCloser(io.MultiReader(strings.NewReader(body), pauseThenEnd(2*RelayStallTimeout)))})
+		}))
+		resp, err := http.Get(srv.URL)
+		if err != nil {
+			t.Errorf("%d-byte body: %v", size, err)
+			srv.Close()
+			continue
+		}
+		got, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		srv.Close()
+		if err != nil || len(got) != size {
+			t.Errorf("%d-byte body whose end arrived after twice the stall timeout: read %d bytes, %v", size, len(got), err)
+		}
+	}
 }
