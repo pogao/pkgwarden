@@ -8,8 +8,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -350,12 +353,47 @@ func heldWhileWaiting(t *testing.T, releases, n int) uint64 {
 	return (after - min(after, before)) / uint64(n)
 }
 
+// heldReleasesEnv tells a process that heldAlone starts the release count
+// to measure.
+const heldReleasesEnv = "PKGWARDEN_TEST_HELD_RELEASES"
+
+// heldAlone returns heldWhileWaiting for the given release count, measured
+// by a new process of this test binary. In this process, runtime timers
+// keep what earlier tests left and free it at any moment, and a heap sample
+// counts it: a proxy's metadata cache lives until its one-minute expiry
+// timer fires, and a closed httptest.Server lives in its stopped timer
+// until the runtime sweeps stopped timers, which the waiting requests' own
+// timers set off.
+func heldAlone(t *testing.T, releases int) uint64 {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.cpu="+strconv.Itoa(runtime.GOMAXPROCS(0)))
+	cmd.Env = append(os.Environ(), heldReleasesEnv+"="+strconv.Itoa(releases))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("measuring %d releases in a new process: %v\n%s", releases, err, out)
+	}
+	for line := range strings.Lines(string(out)) {
+		if s, ok := strings.CutPrefix(line, "held "); ok {
+			held, err := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return held
+		}
+	}
+	t.Fatalf("the process measuring %d releases printed no result:\n%s", releases, out)
+	return 0
+}
+
 func TestRequestsWaitingForARewriteHoldMemoryIndependentOfReleaseCount(t *testing.T) {
 	// macOS queues at most 128 connections that the server has not yet
 	// accepted, and resets the rest.
 	const n = 100
-	few := heldWhileWaiting(t, 40, n)
-	many := heldWhileWaiting(t, 20000, n)
+	if releases, err := strconv.Atoi(os.Getenv(heldReleasesEnv)); err == nil {
+		fmt.Printf("held %d\n", heldWhileWaiting(t, releases, n))
+		return
+	}
+	few, many := heldAlone(t, 40), heldAlone(t, 20000)
 	t.Logf("each of %d requests waiting for a rewrite held %d bytes for 40 releases, %d bytes for 20000", n, few, many)
 	if extra := many - min(many, few); extra > 8<<10 {
 		t.Errorf("each request waiting for a rewrite of a 20000-release package held %d bytes more than for 40 releases, want at most 8 KiB", extra)
