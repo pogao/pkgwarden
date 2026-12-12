@@ -291,7 +291,23 @@ func relay(w http.ResponseWriter, req *http.Request, resp *http.Response) (int64
 	if req.Method == http.MethodHead {
 		return 0, nil
 	}
-	return io.Copy(w, resp.Body)
+	// net/http notices a client that hangs up, but not one that keeps its
+	// connection open and stops reading. A write to that client blocks for
+	// good, and the download holds its upstream stream and request slot
+	// until then (#74). The caller closes the body, which resets the stream.
+	return io.Copy(stallWriter{w, http.NewResponseController(w)}, resp.Body)
+}
+
+// stallWriter fails a write that the client does not accept within
+// RelayStallTimeout. net/http clears the deadline once the response ends.
+type stallWriter struct {
+	w  io.Writer
+	rc *http.ResponseController
+}
+
+func (s stallWriter) Write(p []byte) (int, error) {
+	s.rc.SetWriteDeadline(time.Now().Add(RelayStallTimeout))
+	return s.w.Write(p)
 }
 
 // WriteError maps an upstream failure to a response.
