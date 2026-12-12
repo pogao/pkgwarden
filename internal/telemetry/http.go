@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pogao/pkgwarden/internal/ecosystem"
@@ -138,9 +140,11 @@ func millis(d time.Duration) slog.Attr {
 // every outbound request logs one "upstream" line with the request ID from
 // its context and is recorded in the upstream_requests metrics. A request
 // that got no response counts as code "canceled" when its context ended
-// because the inbound client left, and as "error" otherwise. It logs no
-// header values, because some carry credentials, and sends nothing extra
-// upstream.
+// because the inbound client left, and as "error" otherwise. A request
+// counts as in flight from the start of its round trip until the round trip
+// fails, or until its response body is read to the end, fails a read, or is
+// closed. It logs no header values, because some carry credentials, and
+// sends nothing extra upstream.
 func Transport(base http.RoundTripper) http.RoundTripper {
 	if base == nil {
 		base = http.DefaultTransport
@@ -151,11 +155,13 @@ func Transport(base http.RoundTripper) http.RoundTripper {
 type transport struct{ base http.RoundTripper }
 
 func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	host := req.URL.Host
+	inFlight := upstreamInFlight.WithLabelValues(host)
+	inFlight.Inc()
 	start := time.Now()
 	resp, err := t.base.RoundTrip(req)
 	d := time.Since(start)
 
-	host := req.URL.Host
 	attrs := []slog.Attr{
 		slog.String("method", req.Method),
 		slog.String("host", host),
@@ -163,11 +169,13 @@ func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	code := "error"
 	if err != nil {
+		inFlight.Dec()
 		if errors.Is(context.Cause(req.Context()), errClientLeft) {
 			code = "canceled"
 		}
 		attrs = append(attrs, slog.String("err", err.Error()))
 	} else {
+		resp.Body = untilBodyEnds(resp.Body, inFlight.Dec)
 		code = strconv.Itoa(resp.StatusCode)
 		attrs = append(attrs, slog.Int("status", resp.StatusCode))
 		if resp.ContentLength >= 0 {
@@ -179,4 +187,41 @@ func (t transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	upstreamDuration.WithLabelValues(host).Observe(d.Seconds())
 	slog.Default().LogAttrs(req.Context(), slog.LevelInfo, "upstream", attrs...)
 	return resp, err
+}
+
+// untilBodyEnds wraps body to call end once, at whichever comes first of a
+// read that returns an error, io.EOF included, and Close. A response
+// without a body ends at once, and its body stays http.NoBody.
+func untilBodyEnds(body io.ReadCloser, end func()) io.ReadCloser {
+	if body == nil || body == http.NoBody {
+		end()
+		return body
+	}
+	return &endingBody{ReadCloser: body, end: end}
+}
+
+type endingBody struct {
+	io.ReadCloser
+	end   func()
+	ended atomic.Bool
+}
+
+func (b *endingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.markEnded()
+	}
+	return n, err
+}
+
+func (b *endingBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.markEnded()
+	return err
+}
+
+func (b *endingBody) markEnded() {
+	if b.ended.CompareAndSwap(false, true) {
+		b.end()
+	}
 }

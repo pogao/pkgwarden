@@ -75,6 +75,10 @@ var (
 		Namespace: "pkgwarden", Name: "upstream_request_duration_seconds",
 		Help: "Outbound latency until the response headers arrive, by host.", Buckets: latencyBuckets,
 	}, []string{"host"})
+	upstreamInFlight = metric.NewGaugeVec(prometheus.GaugeOpts{
+		Namespace: "pkgwarden", Name: "upstream_requests_in_flight",
+		Help: "Outbound requests in progress, by host, from the start of the round trip until it fails or the response body is read to the end, fails, or is closed.",
+	}, []string{"host"})
 	cacheRequests = metric.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "pkgwarden", Name: "cache_requests_total",
 		Help: "Cache lookups, by cache (metadata or advisory) and result (hit or miss).",

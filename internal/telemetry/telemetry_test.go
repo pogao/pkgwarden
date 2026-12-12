@@ -9,9 +9,11 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/pogao/pkgwarden/internal/connpool"
 	"github.com/pogao/pkgwarden/internal/telemetry"
 	"github.com/pogao/pkgwarden/internal/telemetry/telemetrytest"
 )
@@ -327,5 +329,199 @@ func TestSetAdvisorySources(t *testing.T) {
 		if got := telemetrytest.Value(t, "pkgwarden_advisory_source_enabled", labels); got != want {
 			t.Errorf("pkgwarden_advisory_source_enabled%v = %v, want %v", labels, got, want)
 		}
+	}
+}
+
+// upstreams are the two ways pkgwarden reaches a registry: HTTP/1 through
+// net/http's transport, and HTTP/2 through connpool, as cmd/pkgwarden sets
+// it up.
+var upstreams = []struct {
+	name  string
+	proto int
+	serve func(t *testing.T, h http.Handler) (*httptest.Server, http.RoundTripper)
+}{
+	{"HTTP/1", 1, func(t *testing.T, h http.Handler) (*httptest.Server, http.RoundTripper) {
+		s := httptest.NewServer(h)
+		t.Cleanup(s.Close)
+		return s, telemetry.Transport(nil)
+	}},
+	{"HTTP/2", 2, func(t *testing.T, h http.Handler) (*httptest.Server, http.RoundTripper) {
+		s := httptest.NewUnstartedServer(h)
+		s.EnableHTTP2 = true
+		s.StartTLS()
+		t.Cleanup(s.Close)
+		return s, telemetry.Transport(connpool.New(&http.Transport{
+			ForceAttemptHTTP2: true,
+			TLSClientConfig:   s.Client().Transport.(*http.Transport).TLSClientConfig.Clone(),
+		}))
+	}},
+}
+
+func upstreamInFlight(t *testing.T, s *httptest.Server) float64 {
+	t.Helper()
+	return telemetrytest.Value(t, "pkgwarden_upstream_requests_in_flight", map[string]string{"host": s.Listener.Addr().String()})
+}
+
+func openUpstream(t *testing.T, ctx context.Context, rt http.RoundTripper, method string, s *httptest.Server, proto int) *http.Response {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, method, s.URL+"/left-pad/-/left-pad-1.3.0.tgz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := (&http.Client{Transport: rt}).Do(req)
+	if err != nil {
+		t.Fatalf("%s upstream: %v", method, err)
+	}
+	if resp.ProtoMajor != proto {
+		resp.Body.Close()
+		t.Fatalf("response over HTTP/%d, want HTTP/%d", resp.ProtoMajor, proto)
+	}
+	return resp
+}
+
+// sendHeadersThenWait sends the response headers and the start of a body
+// that does not end until the request does.
+func sendHeadersThenWait(w http.ResponseWriter, r *http.Request) {
+	io.WriteString(w, "start")
+	http.NewResponseController(w).Flush()
+	<-r.Context().Done()
+}
+
+func TestUpstreamInFlightEndsWithTheResponseBody(t *testing.T) {
+	tarball := strings.Repeat("x", 1<<20)
+	sendTarball := func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, tarball) }
+	tests := []struct {
+		name   string
+		method string
+		serve  http.HandlerFunc
+		open   float64 // in flight between the round trip and end
+		end    func(t *testing.T, body io.Reader, cancel context.CancelFunc)
+	}{
+		{"body closed unread", "GET", sendTarball, 1, nil},
+		{"body read to the end", "GET", sendTarball, 1, func(t *testing.T, body io.Reader, _ context.CancelFunc) {
+			if b, err := io.ReadAll(body); err != nil || len(b) != len(tarball) {
+				t.Fatalf("read %d bytes and %v, want %d bytes and no error", len(b), err, len(tarball))
+			}
+		}},
+		{"body read failed", "GET", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "1000")
+			io.WriteString(w, "partial")
+			http.NewResponseController(w).Flush()
+			panic(http.ErrAbortHandler)
+		}, 1, func(t *testing.T, body io.Reader, _ context.CancelFunc) {
+			if _, err := io.ReadAll(body); err == nil {
+				t.Fatal("read of a body cut short succeeded")
+			}
+		}},
+		{"context canceled with the body open", "GET", sendHeadersThenWait, 1, func(t *testing.T, body io.Reader, cancel context.CancelFunc) {
+			cancel()
+			if _, err := io.ReadAll(body); err == nil {
+				t.Fatal("read after the context was canceled succeeded")
+			}
+		}},
+		{"204 with no body", "GET", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }, 0, nil},
+		{"HEAD", "HEAD", sendTarball, 0, nil},
+	}
+	for _, up := range upstreams {
+		for _, tt := range tests {
+			t.Run(up.name+"/"+tt.name, func(t *testing.T) {
+				telemetrytest.CaptureLogs(t)
+				s, rt := up.serve(t, tt.serve)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				resp := openUpstream(t, ctx, rt, tt.method, s, up.proto)
+				if got := upstreamInFlight(t, s); got != tt.open {
+					t.Errorf("in flight with the response open = %v, want %v", got, tt.open)
+				}
+				if tt.end != nil {
+					tt.end(t, resp.Body, cancel)
+					if got := upstreamInFlight(t, s); got != 0 {
+						t.Errorf("in flight after the body ended, before Close = %v, want 0", got)
+					}
+				}
+				resp.Body.Close()
+				if got := upstreamInFlight(t, s); got != 0 {
+					t.Errorf("in flight after Close = %v, want 0", got)
+				}
+				resp.Body.Close()
+				io.ReadAll(resp.Body)
+				if got := upstreamInFlight(t, s); got != 0 {
+					t.Errorf("in flight after a second Close and a read = %v, want 0", got)
+				}
+			})
+		}
+	}
+}
+
+func TestUpstreamInFlightEndsWhenTheRoundTripFails(t *testing.T) {
+	for _, up := range upstreams {
+		t.Run(up.name+"/connection refused", func(t *testing.T) {
+			telemetrytest.CaptureLogs(t)
+			s, rt := up.serve(t, http.NotFoundHandler())
+			s.Close()
+			req, _ := http.NewRequest("GET", s.URL+"/left-pad", nil)
+			if resp, err := rt.RoundTrip(req); err == nil {
+				resp.Body.Close()
+				t.Fatal("request to a closed server succeeded")
+			}
+			if got := upstreamInFlight(t, s); got != 0 {
+				t.Errorf("in flight after the round trip failed = %v, want 0", got)
+			}
+		})
+		t.Run(up.name+"/canceled before the response", func(t *testing.T) {
+			telemetrytest.CaptureLogs(t)
+			s, rt := up.serve(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			failed := make(chan error, 1)
+			go func() {
+				req, _ := http.NewRequestWithContext(ctx, "GET", s.URL+"/left-pad", nil)
+				resp, err := rt.RoundTrip(req)
+				if err == nil {
+					resp.Body.Close()
+				}
+				failed <- err
+			}()
+			for deadline := time.Now().Add(5 * time.Second); upstreamInFlight(t, s) != 1; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("in flight = %v 5 s into a round trip awaiting its response, want 1", upstreamInFlight(t, s))
+				}
+			}
+			cancel()
+			if err := <-failed; err == nil {
+				t.Fatal("round trip canceled before its response succeeded")
+			}
+			if got := upstreamInFlight(t, s); got != 0 {
+				t.Errorf("in flight after the round trip failed = %v, want 0", got)
+			}
+		})
+	}
+}
+
+func TestUpstreamInFlightCountsEachOpenBodyOnce(t *testing.T) {
+	const n = 5
+	for _, up := range upstreams {
+		t.Run(up.name, func(t *testing.T) {
+			telemetrytest.CaptureLogs(t)
+			s, rt := up.serve(t, http.HandlerFunc(sendHeadersThenWait))
+			var bodies []io.Closer
+			for i := range n {
+				resp := openUpstream(t, context.Background(), rt, "GET", s, up.proto)
+				bodies = append(bodies, resp.Body)
+				if got := upstreamInFlight(t, s); got != float64(i+1) {
+					t.Errorf("in flight with %d bodies open = %v, want %d", i+1, got, i+1)
+				}
+			}
+			var wg sync.WaitGroup
+			for _, b := range bodies {
+				for range 2 {
+					wg.Go(func() { b.Close() })
+				}
+			}
+			wg.Wait()
+			if got := upstreamInFlight(t, s); got != 0 {
+				t.Errorf("in flight after each of %d bodies was closed twice at once = %v, want 0", n, got)
+			}
+		})
 	}
 }
