@@ -41,6 +41,12 @@ const fetchTimeout = 2 * time.Minute
 // lookup that runs out of time counts as policy.UnknownDownloads.
 const DownloadsTimeout = 5 * time.Second
 
+// RelayStallTimeout is how long Relay and ServeArtifact wait for a client to
+// accept the next chunk of an upstream response. A client that takes longer
+// is dropped, and the upstream response is closed. It is a variable only so
+// that tests can shorten it.
+var RelayStallTimeout = time.Minute
+
 // Upstream fetches from upstream registries. Metadata fetched through Fetch
 // or FetchParsed is cached briefly and concurrent identical requests share
 // one round trip. An adapter keeps what it derives from a parsed document
@@ -285,7 +291,30 @@ func relay(w http.ResponseWriter, req *http.Request, resp *http.Response) (int64
 	if req.Method == http.MethodHead {
 		return 0, nil
 	}
-	return io.Copy(w, resp.Body)
+	// net/http notices a client that hangs up, but not one that keeps its
+	// connection open and stops reading. A write to that client blocks for
+	// good, and the download holds its upstream stream and request slot
+	// until then (#74). The caller closes the body, which resets the stream.
+	rc := http.NewResponseController(w)
+	n, err := io.Copy(stallWriter{w, rc}, resp.Body)
+	if err == nil {
+		// net/http writes what it still buffers after the handler returns,
+		// which can be long after the last chunk's deadline.
+		rc.SetWriteDeadline(time.Now().Add(RelayStallTimeout))
+	}
+	return n, err
+}
+
+// stallWriter fails a write that the client does not accept within
+// RelayStallTimeout. net/http clears the deadline once the response ends.
+type stallWriter struct {
+	w  io.Writer
+	rc *http.ResponseController
+}
+
+func (s stallWriter) Write(p []byte) (int, error) {
+	s.rc.SetWriteDeadline(time.Now().Add(RelayStallTimeout))
+	return s.w.Write(p)
 }
 
 // WriteError maps an upstream failure to a response.

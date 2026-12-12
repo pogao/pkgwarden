@@ -134,6 +134,16 @@ func run(ctx context.Context, cfg *config) error {
 	return err
 }
 
+// upstreamStreamWindow is the HTTP/2 receive window of each upstream
+// request, which is how much of a download Go buffers ahead of the client.
+// A download whose client reads slower than the registry sends holds that
+// much heap while it lasts (#74). Go's default is 4 MiB. Each upstream
+// response, metadata included, arrives at most at the window divided by the
+// round trip, about 17 MB/s for 512 KiB at 30 ms. Over a 30 ms, 11 MB/s
+// link, a 40 MB tarball downloaded as fast at 512 KiB as at 4 MiB, and 8%
+// slower at 256 KiB.
+const upstreamStreamWindow = 512 << 10
+
 func upstreamClient(testTLS *tls.Config) *http.Client {
 	return &http.Client{Transport: telemetry.Transport(connpool.New(&http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
@@ -144,6 +154,7 @@ func upstreamClient(testTLS *tls.Config) *http.Client {
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 60 * time.Second,
+		HTTP2:                 &http.HTTP2Config{MaxReceiveBufferPerStream: upstreamStreamWindow},
 	}))}
 }
 
