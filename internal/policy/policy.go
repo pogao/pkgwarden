@@ -227,7 +227,32 @@ func (a *Assessment) File(version, name string) Verdict {
 	return v
 }
 
-// Allowed reports whether version may be served.
+// Allowed reports whether version may be served. It reaches Release's
+// decision without building the findings.
 func (a *Assessment) Allowed(version string) bool {
-	return a.Release(version).Decision != Block
+	return a.decision(version) != Block
+}
+
+// FileAllowed reports whether the file name of version may be served. It
+// reaches File's decision without building the findings.
+func (a *Assessment) FileAllowed(version, name string) bool {
+	d := a.decision(version)
+	if f, ok := a.heldBack[fileKey{version, name}]; ok {
+		d = max(d, f.Decision)
+	}
+	return d != Block
+}
+
+// decision is Release(version).Decision.
+func (a *Assessment) decision(version string) Decision {
+	if !a.index.published[version] {
+		return Block
+	}
+	d := a.Package.Decision
+	for _, fs := range [...][]Finding{a.cooldown[version], a.advised[version], a.heuristic[version]} {
+		for _, f := range fs {
+			d = max(d, f.Decision)
+		}
+	}
+	return d
 }

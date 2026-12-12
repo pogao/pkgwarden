@@ -44,7 +44,9 @@ An `Assessment` holds two kinds of verdict:
 
 `Assessment.Release(version)` merges the package verdict into the release verdict. A version that upstream did not report gets an `unknown-release` block. That rule catches a request for a version that was unpublished or never existed, such as a lockfile entry for a release the registry removed.
 
-`Assessment.File(version, name)` returns the release verdict plus a `cooldown` block when that file is younger than the cooldown and its release is not. The PyPI and RubyGems adapters filter and refuse files with it. See [Files added to an old release](cooldown.md#files-added-to-an-old-release).
+`Assessment.File(version, name)` returns the release verdict plus a `cooldown` block when that file is younger than the cooldown and its release is not. The PyPI and RubyGems adapters refuse files with it. See [Files added to an old release](cooldown.md#files-added-to-an-old-release).
+
+Metadata filtering needs only the decision for each version, not the findings behind it. `Assessment.Allowed(version)` and `Assessment.FileAllowed(version, name)` reach the same decision as `Release` and `File` without building any findings, so a filter that asks about every release allocates nothing per release.
 
 A download request repeats the assessment for the whole package. The upstream metadata and the advisory results come from caches, so the repeat costs little after the first request.
 

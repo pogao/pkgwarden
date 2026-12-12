@@ -211,7 +211,7 @@ func (r *Registry) simple(w http.ResponseWriter, req *http.Request) {
 		}
 		page.versions = append(page.versions, rel.Version)
 		for _, f := range p.releases[rel.Version] {
-			if a.File(rel.Version, f.Filename).Decision == policy.Block {
+			if !a.FileAllowed(rel.Version, f.Filename) {
 				continue
 			}
 			href := r.base(req) + "/pypi/files/" + url.PathEscape(name) + "/" + url.PathEscape(rel.Version) + "/" + url.PathEscape(f.Filename)
