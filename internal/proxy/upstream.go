@@ -295,7 +295,14 @@ func relay(w http.ResponseWriter, req *http.Request, resp *http.Response) (int64
 	// connection open and stops reading. A write to that client blocks for
 	// good, and the download holds its upstream stream and request slot
 	// until then (#74). The caller closes the body, which resets the stream.
-	return io.Copy(stallWriter{w, http.NewResponseController(w)}, resp.Body)
+	rc := http.NewResponseController(w)
+	n, err := io.Copy(stallWriter{w, rc}, resp.Body)
+	if err == nil {
+		// net/http writes what it still buffers after the handler returns,
+		// which can be long after the last chunk's deadline.
+		rc.SetWriteDeadline(time.Now().Add(RelayStallTimeout))
+	}
+	return n, err
 }
 
 // stallWriter fails a write that the client does not accept within
