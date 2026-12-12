@@ -41,6 +41,12 @@ const fetchTimeout = 2 * time.Minute
 // lookup that runs out of time counts as policy.UnknownDownloads.
 const DownloadsTimeout = 5 * time.Second
 
+// RelayStallTimeout is how long Relay and ServeArtifact wait for a client to
+// accept the next chunk of an upstream response. A client that takes longer
+// is dropped, and the upstream response is closed. It is a variable only so
+// that tests can shorten it.
+var RelayStallTimeout = time.Minute
+
 // Upstream fetches from upstream registries. Metadata fetched through Fetch
 // or FetchParsed is cached briefly and concurrent identical requests share
 // one round trip. An adapter keeps what it derives from a parsed document
