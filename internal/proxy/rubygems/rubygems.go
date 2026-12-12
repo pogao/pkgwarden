@@ -212,7 +212,7 @@ func (r *Registry) serveInfo(w http.ResponseWriter, req *http.Request) {
 	}
 	allowed := make(map[string]bool, len(entries))
 	for _, e := range entries {
-		allowed[e.head()] = a.File(e.Number, e.file(name)).Decision != policy.Block
+		allowed[e.head()] = a.FileAllowed(e.Number, e.file(name))
 	}
 	writeInfo(w, req, filterInfo(body, allowed))
 }

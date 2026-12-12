@@ -108,7 +108,7 @@ An adapter serves one registry protocol under `/<ecosystem>/` and describes pack
 Inside the adapter, reuse the shared pieces in `internal/proxy`:
 
 - Fetch metadata with `Upstream.Fetch` or `Upstream.FetchJSON`, which cache it. Open artifacts with `Upstream.Open`, which does not. Copy a release's file to the client with `ServeArtifact`, which counts it in the artifact metrics, and anything else with `Relay`.
-- Call `Engine.Assess` once per request. Pass the package verdict to `Enforce` with `StageMetadata` before you serve metadata, and drop each version for which `Assessment.Allowed` is false.
+- Call `Engine.Assess` once per request. Pass the package verdict to `Enforce` with `StageMetadata` before you serve metadata, and drop each version for which `Assessment.Allowed` is false, or each file for which `Assessment.FileAllowed` is false. Don't read `Release(version).Decision` in that loop: `Release` builds every finding, and on an npm packument with 290 releases that took 42% of pkgwarden's CPU ([#73](https://github.com/pogao/pkgwarden/issues/73)).
 - Pass `Assessment.Release(version)` to `Enforce` with `StageArtifact` before you serve a file. `Enforce` counts the decision, writes the 403, and returns false when the verdict blocks.
 - Pass the request's context to `Enforce`, `ServeArtifact`, and every `Upstream` call, and log with the `slog` `Context` functions, so that every line carries the request ID.
 - Build absolute links with `BaseURL(req, publicURL)`.

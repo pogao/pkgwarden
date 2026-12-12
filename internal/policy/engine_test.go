@@ -672,3 +672,170 @@ func BenchmarkAssessIndexed(b *testing.B) {
 		})
 	}
 }
+
+// verdictsPackage has releases with every kind of release finding: advisories
+// that warn or block, by version and by range, heuristic signals, a release
+// and a file inside the cooldown, and a release with no publish time.
+func verdictsPackage() Package {
+	return Package{Ecosystem: ecosystem.Npm, Name: "acme-widgets", Created: daysAgo(900), WeeklyDownloads: 5000, Releases: []Release{
+		{Version: "1.0.0", Published: daysAgo(800), Publishers: []string{"alice"}},
+		{Version: "1.1.0", Published: daysAgo(600), Publishers: []string{"alice"}},
+		{Version: "1.2.0", Published: daysAgo(500), Publishers: []string{"alice"}},
+		{Version: "1.3.0", Published: daysAgo(400), Publishers: []string{"alice"}},
+		{Version: "1.4.0", Published: daysAgo(300), Publishers: []string{"mallory"}},
+		{Version: "1.5.0", Published: daysAgo(200), Publishers: []string{"eve"}, InstallScripts: true},
+		{Version: "1.6.0", Published: daysAgo(100), Publishers: []string{"alice"},
+			Files: []File{{"acme-1.6.0.tgz", daysAgo(100)}, {"acme-1.6.0-extra.tgz", daysAgo(1)}}},
+		{Version: "1.7.0", Published: daysAgo(2), Publishers: []string{"alice"}},
+		{Version: "1.8.0", Publishers: []string{"alice"}},
+	}}
+}
+
+var verdictsAdvisories = []advisory.Advisory{
+	{ID: "GHSA-low", Kind: advisory.Vulnerability, Severity: advisory.SeverityLow, Ecosystem: ecosystem.Npm,
+		Ranges: []advisory.Range{{Introduced: "0", Fixed: "1.1.0"}}},
+	{ID: "GHSA-medium", Kind: advisory.Vulnerability, Severity: advisory.SeverityMedium, Ecosystem: ecosystem.Npm, Versions: []string{"1.1.0", "1.7.0"}},
+	{ID: "GHSA-high", Kind: advisory.Vulnerability, Severity: advisory.SeverityHigh, Ecosystem: ecosystem.Npm, Versions: []string{"1.2.0"}},
+	{ID: "MAL-release", Kind: advisory.Malicious, Ecosystem: ecosystem.Npm, Versions: []string{"1.3.0"}},
+}
+
+// TestAllowedAgreesWithTheVerdict checks that Allowed and FileAllowed,
+// which skip building findings, reach the decision Release and File report,
+// for every reason a release or file can be blocked or let through.
+func TestAllowedAgreesWithTheVerdict(t *testing.T) {
+	cfg := Config{Cooldown: 7 * 24 * time.Hour, BlockSeverity: advisory.SeverityHigh, Heuristics: defaultHeuristics()}
+	tests := []struct {
+		name string
+		cfg  func(*Config)
+		pkg  func(*Package)
+		src  advisory.Source
+	}{
+		{name: "release findings only"},
+		{name: "heuristics off", cfg: func(c *Config) { c.Heuristics = HeuristicsConfig{} }},
+		{name: "package warns as new", pkg: func(p *Package) { p.Created = daysAgo(10) }},
+		{name: "package blocked by an advisory without versions",
+			src: fakeSource{advs: append(slices.Clip(verdictsAdvisories), advisory.Advisory{ID: "MAL-package", Kind: advisory.Malicious})}},
+		{name: "advisory lookup fails closed", src: fakeSource{advs: verdictsAdvisories, err: errors.New("osv: 503")}},
+		{name: "advisory lookup fails open", cfg: func(c *Config) { c.FailOpen = true },
+			src: fakeSource{advs: verdictsAdvisories, err: errors.New("osv: 503")}},
+		{name: "allowlisted", cfg: func(c *Config) { c.Allow = map[ecosystem.Ecosystem][]string{ecosystem.Npm: {"acme-widgets"}} }},
+	}
+	blockedBy := make(map[Rule]bool)
+	var warnedAllowed, fileHeldBack bool
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, pkg, src := cfg, verdictsPackage(), tt.src
+			if tt.cfg != nil {
+				tt.cfg(&c)
+			}
+			if tt.pkg != nil {
+				tt.pkg(&pkg)
+			}
+			if src == nil {
+				src = fakeSource{advs: verdictsAdvisories}
+			}
+			a := newTestEngine(c, src).Assess(context.Background(), &pkg)
+			versions := []string{"9.9.9"}
+			for _, r := range pkg.Releases {
+				versions = append(versions, r.Version)
+			}
+			for _, version := range versions {
+				v := a.Release(version)
+				if got, want := a.Allowed(version), v.Decision != Block; got != want {
+					t.Errorf("Allowed(%s) = %v, but Release decides %s (findings %+v)", version, got, v.Decision, v.Findings)
+				}
+				for _, f := range v.Findings {
+					if v.Decision == Block && f.Decision == Block {
+						blockedBy[f.Rule] = true
+					}
+				}
+				warnedAllowed = warnedAllowed || v.Decision == Warn
+				names := []string{"unlisted.tgz"}
+				if i := slices.IndexFunc(pkg.Releases, func(r Release) bool { return r.Version == version }); i >= 0 {
+					for _, f := range pkg.Releases[i].Files {
+						names = append(names, f.Name)
+					}
+				}
+				for _, name := range names {
+					fv := a.File(version, name)
+					if got, want := a.FileAllowed(version, name), fv.Decision != Block; got != want {
+						t.Errorf("FileAllowed(%s, %s) = %v, but File decides %s (findings %+v)", version, name, got, fv.Decision, fv.Findings)
+					}
+					fileHeldBack = fileHeldBack || (fv.Decision == Block && v.Decision != Block)
+				}
+			}
+		})
+	}
+	for _, rule := range []Rule{RuleCooldown, RuleVulnerability, RuleMalicious, RuleAdvisoryLookup, RuleHeuristicScore, RuleUnknownRelease} {
+		if !blockedBy[rule] {
+			t.Errorf("no release was blocked by %s, so the comparison does not cover it", rule)
+		}
+	}
+	if !warnedAllowed || !fileHeldBack {
+		t.Errorf("a warned release: %v, a file held back in a release past the cooldown: %v; want both covered", warnedAllowed, fileHeldBack)
+	}
+}
+
+// findingsPackage is an indexed package of n releases that nearly all carry
+// findings: a vulnerability that warns on all but the last 10, a maintainer
+// change on every 10th, and the last release inside the cooldown.
+func findingsPackage(n int) (*Package, *Engine) {
+	pkg := &Package{Ecosystem: ecosystem.Npm, Name: "finalhandler", WeeklyDownloads: 1 << 20, Created: daysAgo(4000)}
+	for i := range n {
+		publisher := "alice"
+		if i%10 == 9 {
+			publisher = fmt.Sprintf("maintainer-%d", i)
+		}
+		pkg.Releases = append(pkg.Releases, Release{Version: fmt.Sprintf("1.%d.0", i), Published: daysAgo(n + 1 - i), Publishers: []string{publisher}})
+	}
+	pkg.Index()
+	advs := []advisory.Advisory{{ID: "GHSA-1", Kind: advisory.Vulnerability, Severity: advisory.SeverityMedium, Ecosystem: ecosystem.Npm,
+		Ranges: []advisory.Range{{Introduced: "0", Fixed: fmt.Sprintf("1.%d.0", n-10)}}}}
+	return pkg, newTestEngine(Config{Cooldown: 7 * 24 * time.Hour, BlockSeverity: advisory.SeverityHigh, Heuristics: defaultHeuristics()}, fakeSource{advs: advs})
+}
+
+func TestAllowedBuildsNothing(t *testing.T) {
+	pkg, e := findingsPackage(300)
+	a := e.Assess(context.Background(), pkg)
+	findings := 0
+	for _, r := range pkg.Releases {
+		findings += len(a.Release(r.Version).Findings)
+	}
+	if findings < len(pkg.Releases) {
+		t.Fatalf("%d releases carry only %d findings", len(pkg.Releases), findings)
+	}
+	n := testing.AllocsPerRun(20, func() {
+		for _, r := range pkg.Releases {
+			a.Allowed(r.Version)
+			a.FileAllowed(r.Version, "package.tgz")
+		}
+	})
+	if n != 0 {
+		t.Errorf("Allowed and FileAllowed over %d releases with %d findings allocated %.0f times, want 0", len(pkg.Releases), findings, n)
+	}
+}
+
+// BenchmarkAssessAndAllowEveryRelease is the policy work of an npm metadata
+// request: assess the package, then ask Allowed about every release. Its
+// allocations should match assess alone.
+func BenchmarkAssessAndAllowEveryRelease(b *testing.B) {
+	pkg, e := findingsPackage(300)
+	ctx := context.Background()
+	b.Run("assess", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			cp := *pkg
+			e.Assess(ctx, &cp)
+		}
+	})
+	b.Run("assess+allowed", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			cp := *pkg
+			a := e.Assess(ctx, &cp)
+			for _, r := range cp.Releases {
+				a.Allowed(r.Version)
+			}
+		}
+	})
+}
