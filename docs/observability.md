@@ -24,6 +24,7 @@ Every pkgwarden series starts with `pkgwarden_`. No metric has a package name or
 | `pkgwarden_artifact_bytes_total` | counter | `ecosystem` | Bytes of those package files. |
 | `pkgwarden_upstream_requests_total` | counter | `host`, `code` | Outbound requests to registries and advisory sources. |
 | `pkgwarden_upstream_request_duration_seconds` | histogram | `host` | Time from sending an outbound request until its response headers arrived. |
+| `pkgwarden_upstream_requests_in_flight` | gauge | `host` | Outbound requests in progress. A request counts from when pkgwarden sends it, including any wait for a free HTTP/2 stream or a new connection to its host, until it fails or its response body is read to the end, fails a read, or is closed. A download keeps counting while pkgwarden copies it to the client, so a slow client holds its upstream request for as long as it takes. |
 | `pkgwarden_cache_requests_total` | counter | `cache`, `result` | Lookups in the metadata cache, the advisory cache, and the Go publish time cache (`cache="go_info"`). |
 | `pkgwarden_advisory_source_enabled` | gauge | `source` | `1` for each advisory source the process queries and `0` for each it does not. OSV is always `1`. GHSA is `1` with a GitHub token, and OpenSSF is `1` with `-openssf`. |
 | `pkgwarden_openssf_last_success_timestamp_seconds` | gauge | none | Unix time of the last successful OpenSSF dataset load. `0` until the first load, and always `0` without `-openssf`. |
@@ -85,6 +86,7 @@ Each query answers one question a security engineer asks about a running proxy.
 | Which upstream host is failing? | `sum by (host) (rate(pkgwarden_upstream_requests_total{code=~"error\|5.."}[5m])) / sum by (host) (rate(pkgwarden_upstream_requests_total{code!="canceled"}[5m]))` |
 | Is a registry rate-limiting pkgwarden? | `sum by (host) (rate(pkgwarden_upstream_requests_total{code="429"}[5m]))` |
 | How slow is each upstream? | `histogram_quantile(0.95, sum by (host, le) (rate(pkgwarden_upstream_request_duration_seconds_bucket[5m])))` |
+| Which upstream host has the most requests in flight right now? | `topk(1, sum by (host) (pkgwarden_upstream_requests_in_flight))` |
 | How often do the caches answer? | `sum by (cache) (rate(pkgwarden_cache_requests_total{result="hit"}[1h])) / sum by (cache) (rate(pkgwarden_cache_requests_total[1h]))` |
 | Which advisory sources does each instance query? | `pkgwarden_advisory_source_enabled == 1` |
 | Which instances lost their GitHub token? | `pkgwarden_advisory_source_enabled{source="ghsa"} == 0` |
